@@ -6,6 +6,8 @@ Todas as mudanças notáveis deste projeto ficam aqui. Formato baseado em
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-23
+
 ### Alterado
 
 - O apply segura a trava do dpkg (`lock-frontend`) enquanto trabalha, para um

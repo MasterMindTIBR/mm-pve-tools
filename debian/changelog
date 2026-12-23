@@ -1,3 +1,31 @@
+mm-pve-tools (0.3.5-1) unstable; urgency=medium
+
+  * Alterado:
+
+  * O apply segura a trava do dpkg (`lock-frontend`) enquanto trabalha, para um
+    upgrade não começar no meio dele. Sem mudança a fazer isso dura menos de um
+    segundo; um `apt-get` manual que caia nesse instante avisa que a trava é do
+    mm-pve, e basta repetir ou usar `-o DPkg::Lock::Timeout=60`.
+  * Só um apply por vez em cada node: timer, GUI e CLI esperam uns pelos outros.
+
+  * Corrigido:
+
+  * O apply do timer não roda mais no meio de um upgrade: com apt/dpkg em
+    andamento ele sai com sucesso, sem mudar nada, e tenta no ciclo seguinte. A
+    verificação já existia, mas testava a trava com `flock()`, que não enxerga a
+    trava `fcntl()` do apt/dpkg, e por isso nunca detectava o upgrade. O reload
+    dos daemons podia coincidir com o do próprio pacote do PVE e deixar o
+    `pve-ha-lrm` parado. O `dpkg_locked` da aba Updates tinha o mesmo erro.
+  * O reload agendado pelo apply da GUI também respeita o apt/dpkg: fica
+    pendente e o próximo apply o executa.
+  * Daemon que não volta depois do reload não bloqueia mais o módulo até um
+    `mm-pve patch clear-failures` manual. O patch continua sendo revertido e o
+    status mostra a falha com o horário da próxima tentativa, que é automática:
+    no ciclo seguinte e depois com espera crescente, até 6 horas. Falha de
+    âncora ou de compilação continua esperando mudança de versão.
+
+ -- MasterMind TI <infra@mastermindti.cloud>  Wed, 23 Dec 2026 17:16:33 -0300
+
 mm-pve-tools (0.3.4-1) unstable; urgency=medium
 
   * Alterado:
