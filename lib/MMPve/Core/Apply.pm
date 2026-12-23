@@ -13,6 +13,7 @@ use JSON::PP qw(decode_json);
 use POSIX qw(strftime);
 use MMPve::Core::Config;
 use MMPve::Core::Modules;
+use MMPve::Core::NodeLock;
 use MMPve::Core::Patch;
 use MMPve::Core::Runner;
 use MMPve::Core::Util qw(root_path read_file write_file_atomic ensure_dir log_line json_encode);
@@ -25,21 +26,33 @@ sub state_path {
 
 sub _now { return strftime('%Y-%m-%dT%H:%M:%S%z', localtime) }
 
-# opts: patches => 0|1 (default 1), dry_run => 1
+# Nada foi feito: quem chamou sai com sucesso e o próximo ciclo do timer tenta.
+sub _skipped {
+    my ($reason) = @_;
+    log_line("apply: skipped ($reason)");
+    return {
+        ok => 1, skipped => 1, reason => $reason,
+        revision => eval { MMPve::Core::Config->load->{revision} },
+    };
+}
+
+# opts: patches => 0|1 (default 1), dry_run => 1, no_reload => 1,
+# allow_updates => 1 (chamado pelo próprio job de update),
+# under_dpkg => 1 (chamado pelo postinst, com a trava do dpkg já tomada)
 sub apply_all {
     my ($class, %opts) = @_;
     if (!$opts{allow_updates}) {
         my $busy = eval {
             require MMPve::Module::Updates;
-            MMPve::Module::Updates->active_job || MMPve::Module::Updates->dpkg_locked;
+            MMPve::Module::Updates->active_job;
         };
-        if ($busy) {
-            return {
-                ok => 1, skipped => 1, reason => 'update is running or dpkg is locked',
-                revision => eval { MMPve::Core::Config->load->{revision} },
-            };
-        }
+        return _skipped('update job is running') if $busy;
     }
+    # Mantida até o fim do apply: enquanto isso nenhum apt/dpkg começa.
+    my ($lock, $reason) = MMPve::Core::NodeLock->acquire(
+        under_dpkg => $opts{under_dpkg} ? 1 : 0);
+    return _skipped($reason) unless $lock;
+
     my $cfg = eval { MMPve::Core::Config->load };
     my $cfg_err = $@;
     if ($cfg_err) {
@@ -67,6 +80,10 @@ sub apply_all {
             1;
         };
     }
+    if ($patches_requested && !$opts{no_reload} && MMPve::Core::Patch->reload_pending) {
+        # reload adiado por um apt/dpkg em andamento (ver Patch::defer_reload)
+        $res{deferred_reload} = MMPve::Core::Patch->reload_verify;
+    }
     if ($patches_requested) {    # garante patches (idempotente), conforme estado efetivo
         $res{patches} = MMPve::Core::Patch->apply(
             active_modules => $patch_mode,
@@ -93,6 +110,7 @@ sub apply_all {
     $res{finished} = _now();
     $res{ok} = 1;
     $res{ok} = 0 if $res{patches} && !$res{patches}{ok};
+    $res{ok} = 0 if $res{deferred_reload} && !$res{deferred_reload}{ok};
     for my $n (sort keys %{ $res{modules} }) {
         $res{ok} = 0 if !$res{modules}{$n}{ok};
     }

@@ -12,10 +12,17 @@ use warnings;
 use Digest::SHA qw(sha256_hex);
 use File::Copy qw(copy);
 use JSON::PP qw(decode_json encode_json);
+use POSIX qw(strftime);
 use MMPve::Core::Runner;
 use MMPve::Core::Util qw(root_path read_file write_file_atomic ensure_dir log_line random_uuid json_encode);
 
 our $VERSION = '@MM_PVE_VERSION@';
+
+# Falha de reload costuma ser do momento (daemon ocupado, upgrade em curso), não
+# do patch: tenta de novo sozinho, com espera crescente para não reiniciar os
+# daemons a cada ciclo do timer.
+our $RELOAD_RETRY_FIRST = 60;
+our $RELOAD_RETRY_MAX = 6 * 3600;
 
 my $CORE = '__core__';
 my %TARGETS = (
@@ -244,6 +251,41 @@ sub _failure_record {
         };
     }
     return $failure;
+}
+
+# Registra a falha de reload depois da reversão, com os arquivos já limpos.
+sub _record_reload_failure {
+    my ($class, $ids, $all, $failed_target, $previous_attempts) = @_;
+    my (%raw, %hashes);
+    for my $id (@{$ids}) {
+        $raw{$id} = eval { read_file(root_path($all->{$id}{path})) } // '';
+        $hashes{$id} = sha256_hex($raw{$id});
+    }
+    my $attempts = $previous_attempts + 1;
+    # 1 min (o próximo ciclo), depois 10 min, 20 min, 40 min... até o máximo
+    my $delay = $attempts == 1 ? $RELOAD_RETRY_FIRST
+        : $attempts > 12 ? $RELOAD_RETRY_MAX : 300 * 2 ** ($attempts - 1);
+    $delay = $RELOAD_RETRY_MAX if $delay > $RELOAD_RETRY_MAX;
+    my $retry_after = time() + $delay;
+    my $error = 'daemon did not become active after reload; module patch reverted'
+        . " (attempt $attempts, automatic retry after "
+        . strftime('%Y-%m-%dT%H:%M:%S%z', localtime($retry_after)) . ')';
+    my $state = _patch_state();
+    my $failure = $class->_failure_record($state, $ids, $all, \%raw, \%hashes,
+        $class->_owner_versions($ids, $all), $failed_target, $error);
+    $failure->{reload_attempts} = $attempts;
+    $failure->{retry_after} = $retry_after;
+    $class->_save_patch_state($state);
+    return $failure;
+}
+
+sub _retry_due {
+    my ($entry) = @_;
+    my $failure = ref($entry) eq 'HASH' ? $entry->{failure} : undef;
+    return 0 unless ref($failure) eq 'HASH' && defined($failure->{retry_after});
+    my $wait = $failure->{retry_after} - time();
+    # Espera maior que o máximo só existe se o relógio voltou: não confia nela.
+    return $wait <= 0 || $wait > $RELOAD_RETRY_MAX ? 1 : 0;
 }
 
 sub _failure_changed {
@@ -655,15 +697,21 @@ sub _sync_group {
         $source_hashes{$id} = sha256_hex($raw_now);
     }
 
+    my $reload_attempts = 0;
     if ($want_on) {
-        my ($blocked, $changed) = (0, 0);
+        my ($blocked, $changed, $retry) = (0, 0, 0);
         for my $id (@{$ids}) {
             next unless $state->{$id} && $state->{$id}{previous_failure};
             $blocked = 1;
             $changed = 1 if $class->_failure_changed($state->{$id}, $ids, $all,
                 \%source_hashes, $owner_versions);
+            $retry = 1 if _retry_due($state->{$id});
+            my $failure = $state->{$id}{failure};
+            my $attempts = ref($failure) eq 'HASH' ? $failure->{reload_attempts} // 0 : 0;
+            $reload_attempts = $attempts if $attempts > $reload_attempts;
         }
-        if ($blocked && !$changed) {
+        $reload_attempts = 0 if $changed;    # arquivo novo, contagem nova
+        if ($blocked && !$changed && !$retry) {
             my $entry = (grep { $state->{$_} && $state->{$_}{previous_failure} } @{$ids})[0];
             my $failure = _failure_for_target($state->{$entry});
             my $error = $failure ? $failure->{error} : 'previous patch failure';
@@ -679,7 +727,7 @@ sub _sync_group {
             $group->{failure} = $failure if $failure;
             return $group;
         }
-        if ($changed) {
+        if ($changed || $retry) {
             delete $state->{$_}
                 for grep { $state->{$_} && $state->{$_}{previous_failure} } @{$ids};
         }
@@ -792,12 +840,12 @@ sub _sync_group {
         if (!$reload->{ok}) {
             my $rev = $class->_sync_group($module, $ids, $all, 0, %opts, no_restart => 1);
             $group->{reverted} = $rev->{changed}; $group->{recovery_reload} = $class->_restart_and_verify($group->{daemons});
-            $group->{ok} = 0; $group->{error} = 'daemon did not become active after reload; module patch reverted';
-            my $reload_state = _patch_state();
-            $group->{failure} = $class->_failure_record($reload_state, $ids, $all, \%raw,
-                \%source_hashes, $owner_versions, $changed[0], $group->{error});
+            $group->{failure} = $class->_record_reload_failure($ids, $all, $changed[0], $reload_attempts)
+                if $want_on;
+            $group->{ok} = 0;
+            $group->{error} = $group->{failure} ? $group->{failure}{error}
+                : 'daemon did not become active after reload';
             $group->{failed_target} = $changed[0];
-            $class->_save_patch_state($reload_state);
         }
     }
     return $group;
@@ -915,6 +963,26 @@ sub reload_services {
     return $class->_restart_and_verify($opts{daemons});
 }
 
+sub reload_pending {
+    my ($class) = @_;
+    my $pending = _patch_state()->{pending_reload};
+    return ref($pending) eq 'ARRAY' && @{$pending} ? 1 : 0;
+}
+
+# O reload não pode rodar agora (apt/dpkg em andamento): fica pendente para o
+# próximo apply_all.
+sub defer_reload {
+    my ($class, $reason, %opts) = @_;
+    my $fallback = $opts{fallback_daemons};
+    if (!$class->reload_pending && ref($fallback) eq 'ARRAY' && @{$fallback}) {
+        my $state = _patch_state();
+        $state->{pending_reload} = [{ module => undef, daemons => $fallback, target_ids => [] }];
+        $class->_save_patch_state($state);
+    }
+    log_line("patch: reload deferred ($reason)");
+    return { ok => 1, skipped => 1, reason => $reason };
+}
+
 sub reload_verify {
     my ($class, %opts) = @_;
     my $state = _patch_state();
@@ -939,6 +1007,8 @@ sub reload_verify {
                 my $reverted = $class->_sync_group($module, \@ids, $all, 0,
                     no_restart => 1, syntax_check => 'never');
                 $result->{reverted} = $reverted->{changed};
+                $class->_record_reload_failure(\@ids, $all, $ids[0], 0)
+                    if @ids && $pending_group->{enabled};
             }
             $result->{recovery_reload} = $class->_restart_and_verify($daemons);
             $result->{ok} = 0;
@@ -948,6 +1018,7 @@ sub reload_verify {
         }
         push @results, $result;
     }
+    $state = _patch_state();    # a reversão acima gravou o estado
     delete $state->{pending_reload};
     $class->_save_patch_state($state);
     return { ok => $ok, groups => \@results };

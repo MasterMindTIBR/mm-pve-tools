@@ -10,7 +10,9 @@ export PATH
 
 apply_state() {
     if command -v mm-pve >/dev/null 2>&1; then
-        mm-pve apply || true
+        # O dpkg que roda este script já segura a trava; sem a opção o apply
+        # veria a trava tomada e não faria nada.
+        mm-pve apply --from-postinst || true
     elif [ -x /usr/lib/mm-pve-tools/apply-patches ]; then
         /usr/lib/mm-pve-tools/apply-patches || true
     fi

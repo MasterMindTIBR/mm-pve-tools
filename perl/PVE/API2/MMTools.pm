@@ -187,7 +187,9 @@ __PACKAGE__->register_method({
                 . ($data->{error} || 'result ok=false') . "\n"
                 unless $data->{ok};
 
-            if ($data->{reload_required}) {
+            if ($data->{skipped}) {
+                print "apply skipped: $data->{reason}; the timer will retry\n";
+            } elsif ($data->{reload_required}) {
                 my $unit = 'mm-pve-reload-' . substr(random_uuid(), 0, 12);
                 my $reload = MMPve::Core::Runner->run([
                     'systemd-run', '--no-block', '--collect', "--unit=$unit",
