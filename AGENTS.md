@@ -67,6 +67,17 @@ my $res = MMPve::Core::Runner->run(['pvesh', 'get', '/version'], timeout => 30);
 my $data = MMPve::Core::Runner->pvesh(get => '/cluster/status');   # JSON decodificado; die em erro
 ```
 
+### NodeLock (apply x apt/dpkg)
+
+```perl
+my ($lock, $reason) = MMPve::Core::NodeLock->acquire;   # undef = pule e saia com sucesso
+```
+
+Todo código que grava patch ou recarrega daemon fora do dpkg segura essa trava
+até terminar. apt/dpkg usam `fcntl`, não `flock`: nunca teste
+`/var/lib/dpkg/lock*` com `flock()`. O postinst usa `mm-pve apply
+--from-postinst`, porque o dpkg que o executa já tem a trava.
+
 ### ModuleBase
 
 ```perl

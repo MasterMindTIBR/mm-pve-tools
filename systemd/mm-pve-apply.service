@@ -6,6 +6,7 @@ ConditionPathExists=/etc/pve/mm-tools/config.json
 
 [Service]
 Type=oneshot
+# Com apt/dpkg em andamento sai com sucesso sem fazer nada; o próximo ciclo tenta
 ExecStart=/usr/sbin/mm-pve apply
 # Nunca demora mais que o ciclo do timer
 TimeoutStartSec=4min

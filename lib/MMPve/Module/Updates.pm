@@ -7,7 +7,6 @@ use strict;
 use warnings;
 use base qw(MMPve::Core::ModuleBase);
 
-use Fcntl qw(:flock);
 use JSON::PP qw(decode_json);
 use POSIX qw(strftime);
 use Time::HiRes ();
@@ -15,6 +14,7 @@ use Sys::Hostname qw(hostname);
 
 use MMPve::Core::Apply;
 use MMPve::Core::Config;
+use MMPve::Core::NodeLock;
 use MMPve::Core::Runner;
 use MMPve::Core::Util qw(root_path read_file write_file_atomic ensure_dir random_uuid log_line json_encode utf8_bytes);
 
@@ -298,16 +298,7 @@ sub active_job {
 
 sub dpkg_locked {
     my ($class) = @_;
-    for my $name (qw(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock)) {
-        my $path = root_path($name);
-        my $fh;
-        next unless open($fh, '+<', $path) || open($fh, '<', $path);
-        my $busy = !flock($fh, LOCK_EX | LOCK_NB);
-        flock($fh, LOCK_UN) unless $busy;
-        close($fh);
-        return 1 if $busy;
-    }
-    return 0;
+    return MMPve::Core::NodeLock->dpkg_busy ? 1 : 0;
 }
 
 sub _kernel_state {
@@ -620,6 +611,8 @@ sub run_job {
                     $result = { ok => 1, state => 'warning',
                         warning => "post-update apply failed: $detail", error => "post-update apply failed: $detail" };
                 } else {
+                    _append_log($state->{log}, "apply skipped: $apply->{reason}; the timer will retry\n")
+                        if $apply->{skipped};
                     $result = { ok => 1, apply => $apply };
                 }
             }
